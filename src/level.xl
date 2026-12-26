@@ -1,0 +1,34 @@
+// How important a line is.
+from "std" import String, Option, assert
+
+export enum Level: u8 { Debug, Info, Warn, Error }
+
+/// The name in the output: `debug`, `info`, `warn` or `error`.
+export fn levelName(level: Level) -> str {
+    switch level {
+        case Level.Debug { return "debug" }
+        case Level.Info { return "info" }
+        case Level.Warn { return "warn" }
+        case Level.Error { return "error" }
+    }
+}
+
+/// The level with that name, in any case; for a flag or an environment variable.
+export fn levelOf(name: *String) -> Option<Level> {
+    for level in [Level.Debug, Level.Info, Level.Warn, Level.Error] {
+        if name.equalsIgnoreCase(levelName(*level)) { return Option.Some(*level) }
+    }
+    return Option.None
+}
+
+@test fn levelOfReadsEveryName() {
+    for level in [Level.Debug, Level.Info, Level.Warn, Level.Error] {
+        assert!(levelOf(&String(levelName(*level))).unwrap() == *level)
+    }
+    assert!(levelOf(&String("WARN")).unwrap() == Level.Warn)
+}
+
+@test fn levelOfRefusesOtherText() {
+    assert!(levelOf(&String("")).isNone())
+    assert!(levelOf(&String("warning")).isNone())
+}

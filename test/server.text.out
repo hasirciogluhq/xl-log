@@ -1,0 +1,4 @@
+TIME INFO  listening service=izci port=8000
+TIME DEBUG headers read service=izci request_id=req-1 count=12
+TIME INFO  request served service=izci request_id=req-1 path=/v1/logs status=200 seconds=0.25
+TIME ERROR store failed service=izci request_id=req-1 error="no space left on \"disk\"\n"

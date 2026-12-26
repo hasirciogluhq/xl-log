@@ -1,0 +1,6 @@
+[package]
+name = "xl-log"
+description = "Structured logging: one JSON or text line for each event, whole lines from any thread"
+root = "src"
+
+[dependencies]

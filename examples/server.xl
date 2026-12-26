@@ -1,0 +1,22 @@
+// The log of a small server: LOG_FORMAT=text gives lines for people, LOG_LEVEL=debug more of them.
+from "std" import String, format
+from "std/os/env" import get
+from "../src/index" import Format, Level, Logger, Output, child, debug, error, field, formatOf, info, levelOf
+
+fn answer(log: *Logger, path: *String) {
+    debug(log, "headers read", field("count", 12))
+    info(log, "request served", field("path", path), field("status", 200), field("seconds", 0.25))
+}
+
+@entry fn main() -> i32 {
+    local level = levelOf(&get(&String("LOG_LEVEL")).unwrapOr(String())).unwrapOr(Level.Info)
+    local shape = formatOf(&get(&String("LOG_FORMAT")).unwrapOr(String())).unwrapOr(Format.Json)
+
+    local log = child(&Logger(level, shape, Output.Stdout), field("service", "izci"))
+    info(&log, "listening", field("port", 8000))
+
+    local request = child(&log, field("request_id", &format("req-{}", 1)))
+    answer(&request, &String("/v1/logs"))
+    error(&request, "store failed", field("error", "no space left on \"disk\"\n"))
+    return 0
+}
