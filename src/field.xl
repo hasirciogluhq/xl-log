@@ -1,0 +1,20 @@
+// One named value of a line.
+from "std" import String
+
+export enum Value {
+    Int(i64)
+    Uint(u64)
+    Float(f64)
+    Bool(bool)
+    Text(str)
+}
+
+/// Lends its key and its text: a field is made in the call that logs it, not stored.
+export struct Field { key: str, value: Value }
+
+export fn field(key: str, value: i64) -> Field { return Field { key: key, value: Value.Int(value) } }
+export fn field(key: str, value: u64) -> Field { return Field { key: key, value: Value.Uint(value) } }
+export fn field(key: str, value: f64) -> Field { return Field { key: key, value: Value.Float(value) } }
+export fn field(key: str, value: bool) -> Field { return Field { key: key, value: Value.Bool(value) } }
+export fn field(key: str, value: str) -> Field { return Field { key: key, value: Value.Text(value) } }
+export fn field(key: str, value: *String) -> Field { return Field { key: key, value: Value.Text(value.asStr()) } }

@@ -1,0 +1,123 @@
+// The logger: decides which events are written and puts their line together.
+from "std" import String, Arc, arcOf, sysClockNanos
+from "level" import Level
+from "line" import Format, appendHead, appendField, appendEnd
+from "output" import Output, LineWriter
+
+/// Writes events of its level and above. Any number of threads may use one logger at once.
+export class Logger {
+    level: Level
+    format: Format
+    out: Arc<LineWriter>
+    context: String             // the fields of every line, already as text
+    now: fn() -> i64            // nanoseconds since 1970
+
+    fn init(self, level: Level, format: Format, output: Output) {
+        self.level = level
+        self.format = format
+        self.out = arcOf(LineWriter(output))
+        self.context = String()
+        self.now = sysClockNanos
+    }
+
+    /// For a caller that would do work only to fill a field.
+    fn enabled(self, level: Level) -> bool { return level as u8 >= self.level as u8 }
+
+    fn init(self, level: Level, format: Format, out: Arc<LineWriter>, context: String, now: fn() -> i64) {
+        self.level = level
+        self.format = format
+        self.out = out
+        self.context = context
+        self.now = now
+    }
+
+    /// Lines that the output did not take, those of the parent and of all children together.
+    fn lost(self) -> u64 { return self.out.get().lostLines() }
+}
+
+/// Writes one line, `info(&log, "listening", field("port", 8000))`, and returns when the output has it. `fields` are results of
+/// `field`. A line that could not be written is counted by `Logger.lost`.
+export fn debug(log: *Logger, message: str, ..fields) { logAt(log, Level.Debug, message, ..fields) }
+export fn info(log: *Logger, message: str, ..fields) { logAt(log, Level.Info, message, ..fields) }
+export fn warn(log: *Logger, message: str, ..fields) { logAt(log, Level.Warn, message, ..fields) }
+export fn error(log: *Logger, message: str, ..fields) { logAt(log, Level.Error, message, ..fields) }
+
+/// The same with a level that the program picks while it runs.
+export fn logAt(log: *Logger, level: Level, message: str, ..fields) {
+    if !log.enabled(level) { return }
+    local line = String()
+    appendHead(&line, log.format, log.now(), level, message)
+    line.append(&log.context)
+    for f in fields { appendField(&line, log.format, &f) }
+    appendEnd(&line, log.format)
+    log.out.get().write(&line)
+}
+
+/// A logger with the same output and level whose lines all carry `fields` too. It may outlive `log`.
+export fn child(log: *Logger, ..fields) -> Logger {
+    local made = Logger(log.level, log.format, log.out.clone(), log.context.clone(), log.now)
+    for f in fields { appendField(&made.context, log.format, &f) }
+    return made
+}
+
+#if test
+from "std" import assert, Thread, threadStart, threadJoin, Vec
+from "field" import field
+
+fn fixedNow() -> i64 { return 0 }
+
+fn logger(level: Level, out: *String) -> Logger {
+    local log = Logger(level, Format.Text, Output.To(*out))
+    log.now = fixedNow
+    return log
+}
+
+define THREADS = 8
+define LINES = 500
+
+fn writeMany(arg: *void) {
+    local log = arg as *Logger
+    for i in 0..LINES { info(log, "a line that is not short", field("n", i), field("end", "yes")) }
+}
+
+@test fn eventsBelowTheLevelAreNotWritten() {
+    local out = String()
+    local log = logger(Level.Warn, &out)
+    debug(&log, "a")
+    info(&log, "b")
+    warn(&log, "c")
+    error(&log, "d")
+    assert!(out.equals("1970-01-01T00:00:00.000000Z WARN  c\n1970-01-01T00:00:00.000000Z ERROR d\n"))
+}
+
+@test fn aChildAddsItsFieldsToEveryLine() {
+    local out = String()
+    local log = logger(Level.Info, &out)
+    local request = child(&child(&log, field("service", "izci")), field("request_id", 7))
+    info(&request, "done", field("ok", true))
+    assert!(out.endsWith("done service=izci request_id=7 ok=true\n"))
+    out.clear()
+    info(&log, "done")
+    assert!(out.endsWith(" done\n"))
+}
+
+@test fn aChildMayOutliveItsParent() {
+    local out = String()
+    local orphan = child(&logger(Level.Info, &out), field("a", 1))
+    info(&orphan, "m")
+    assert!(out.endsWith("m a=1\n"))
+}
+
+@test fn linesOfManyThreadsStayWhole() {
+    local out = String()
+    local log = logger(Level.Info, &out)
+    local threads = Vec<Thread>()
+    for i in 0..THREADS { threads.push(threadStart(writeMany, &log as *void)) }
+    for thread in threads { threadJoin(*thread) }
+    local lines = out.lines()
+    assert!(lines.length() == THREADS * LINES)
+    for line in lines {
+        assert!(line.startsWith("1970-01-01T00:00:00.000000Z INFO  a line that is not short n=") && line.endsWith(" end=yes"))
+    }
+}
+#endif

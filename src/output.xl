@@ -1,0 +1,103 @@
+// Where the lines go: one whole line at a time, from any thread.
+from "std" import String, Writer, Mutex, mutexLock, mutexUnlock, sys
+
+export enum Output {
+    Stdout
+    Stderr
+    /// A writer of the caller, which must outlive every logger on it. It is called by one thread at a time.
+    To(Writer)
+}
+
+/// Shared by a logger and its children.
+export class LineWriter {
+    output: Output
+    lock: Mutex
+    lost: u64
+    torn: bool          // the last line was written in part
+
+    fn init(self, output: Output) {
+        self.output = output
+        self.lock = Mutex { state: 0 }
+        self.lost = 0
+        self.torn = false
+    }
+
+    /// Writes `line`, which ends with a line break, or counts it as lost.
+    fn write(self, line: *String) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if self.torn && self.put(&String("\n")) == 1 { self.torn = false }
+        local done = self.torn ? 0 : self.put(line)
+        if done == line.length() { return }
+        self.lost += 1
+        if done > 0 { self.torn = true }
+    }
+
+    fn lostLines(self) -> u64 {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        return self.lost
+    }
+
+    /// How many bytes were written.
+    fn put(self, text: *String) -> usize {
+        switch self.output {
+            case Output.Stdout { return putAll(1, text) }
+            case Output.Stderr { return putAll(2, text) }
+            case Output.To(w) {
+                local n = w.write(text)
+                return n < 0 ? 0 : n as usize
+            }
+        }
+    }
+}
+
+define INTERRUPTED = -4         // EINTR of Linux and macOS: a signal came before the first byte
+
+/// `sysWrite` may take a part only, for example on a pipe that is nearly full.
+fn putAll(fd: i32, text: *String) -> usize {
+    local s = text.asStr()
+    local done: usize = 0
+    while done < s.len {
+        local n = sys.sysWrite(fd, &s.ptr[done], s.len - done)
+        if n == INTERRUPTED { continue }
+        if n <= 0 { break }
+        done += n as usize
+    }
+    return done
+}
+
+#if test
+from "std" import assert
+
+/// Takes `room` bytes, then nothing.
+class Narrow {
+    text: String
+    room: usize
+    fn init(self, room: usize) {
+        self.text = String()
+        self.room = room
+    }
+}
+impl Writer for Narrow {
+    fn write(self, s: *String) -> isize {
+        local n = s.length() < self.room ? s.length() : self.room
+        self.text.append(s.asStr()[..n])
+        self.room -= n
+        return n as isize
+    }
+}
+
+@test fn aLineThatWasCutDoesNotSpoilTheNext() {
+    local narrow = Narrow(6)
+    local out = LineWriter(Output.To(narrow))
+    out.write(&String("one\n"))
+    out.write(&String("two\n"))
+    out.write(&String("three\n"))
+    assert!(out.lostLines() == 2)
+    narrow.room = 100
+    out.write(&String("four\n"))
+    assert!(narrow.text.equals("one\ntw\nfour\n"))
+    assert!(out.lostLines() == 2)
+}
+#endif

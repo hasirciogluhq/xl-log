@@ -1,0 +1,255 @@
+// The text of a line, as JSON or for people. Whatever the values hold, the result is valid UTF-8 without a line break inside, so a
+// value cannot forge a second line.
+from "std" import String, Option, fmtAppend, fromUnixSeconds, formatRfc3339, utf8Decode
+from "level" import Level, levelName
+from "field" import Field, Value
+
+export enum Format: u8 {
+    /// `{"time":"...","level":"info","message":"...","port":8000}`
+    Json
+    /// `2026-12-26T03:29:31.123456Z INFO  listening port=8000`
+    Text
+}
+
+/// The format named `json` or `text`, in any case; for a flag or an environment variable.
+export fn formatOf(name: *String) -> Option<Format> {
+    if name.equalsIgnoreCase("json") { return Option.Some(Format.Json) }
+    if name.equalsIgnoreCase("text") { return Option.Some(Format.Text) }
+    return Option.None
+}
+
+/// Appends what stands before the fields.
+export fn appendHead(out: *String, format: Format, nanos: i64, level: Level, message: str) {
+    switch format {
+        case Format.Json {
+            out.append("{\"time\":\"")
+            appendTime(out, nanos)
+            out.append("\",\"level\":\"")
+            out.append(levelName(level))
+            out.append("\",\"message\":")
+            appendQuoted(out, message)
+        }
+        case Format.Text {
+            appendTime(out, nanos)
+            switch level {
+                case Level.Debug { out.append(" DEBUG ") }
+                case Level.Info { out.append(" INFO  ") }
+                case Level.Warn { out.append(" WARN  ") }
+                case Level.Error { out.append(" ERROR ") }
+            }
+            if isClean(message) { out.append(message) } else { appendQuoted(out, message) }
+        }
+    }
+}
+
+/// Appends one field with the separator before it.
+export fn appendField(out: *String, format: Format, f: *Field) {
+    // A second `time`, `level` or `message` would hide the one of the line.
+    local taken = f.key == "time" || f.key == "level" || f.key == "message"
+    switch format {
+        case Format.Json {
+            out.push(b',')
+            if taken {
+                out.append("\"_")
+                out.append(f.key)
+                out.push(b'"')
+            } else {
+                appendQuoted(out, f.key)
+            }
+            out.push(b':')
+            appendJsonValue(out, &f.value)
+        }
+        case Format.Text {
+            out.push(b' ')
+            if taken { out.push(b'_') }
+            appendWord(out, f.key)
+            out.push(b'=')
+            appendTextValue(out, &f.value)
+        }
+    }
+}
+
+export fn appendEnd(out: *String, format: Format) {
+    if format == Format.Json { out.push(b'}') }
+    out.push(b'\n')
+}
+
+fn appendJsonValue(out: *String, value: *Value) {
+    switch *value {
+        case Value.Text(s) { appendQuoted(out, s) }
+        case Value.Float(x) {
+            // JSON has no number for these.
+            if isFinite(x) { fmtAppend(out, "{}", x) } else { fmtAppend(out, "\"{}\"", x) }
+        }
+        case Value.Int, Value.Uint, Value.Bool { appendTextValue(out, value) }
+    }
+}
+
+fn appendTextValue(out: *String, value: *Value) {
+    switch *value {
+        case Value.Int(n) { fmtAppend(out, "{}", n) }
+        case Value.Uint(n) { fmtAppend(out, "{}", n) }
+        case Value.Float(x) { fmtAppend(out, "{}", x) }
+        case Value.Bool(b) { out.append(b ? "true" : "false") }
+        case Value.Text(s) { appendWord(out, s) }
+    }
+}
+
+fn isFinite(x: f64) -> bool { return x - x == 0.0 }
+
+/// `s` as it is when it reads as one word, else in quotes.
+fn appendWord(out: *String, s: str) {
+    local word = s.len > 0 && isClean(s)
+    for c in s { if c == b' ' || c == b'=' || c == b'"' || c == b'\\' { word = false } }
+    if word { out.append(s) } else { appendQuoted(out, s) }
+}
+
+/// True when `s` can stand without quotes: valid UTF-8 without control characters.
+fn isClean(s: str) -> bool {
+    local i: usize = 0
+    while i < s.len {
+        local n: usize = 1
+        if isControl(utf8Decode(&s.ptr[i], s.len - i, &n)) { return false }
+        i += n
+    }
+    return true
+}
+
+/// Also true for a byte that is not UTF-8, which decodes to -1. C1 controls and DEL count: some terminals obey them.
+fn isControl(code: i32) -> bool { return code < 0x20 || (code >= 0x7f && code < 0xa0) }
+
+/// Appends `s` as a JSON string. Control characters are escaped; a byte that is not UTF-8 becomes U+FFFD.
+fn appendQuoted(out: *String, s: str) {
+    out.push(b'"')
+    local done: usize = 0
+    local i: usize = 0
+    while i < s.len {
+        local c = s[i]
+        if c >= b' ' && c < 0x7f && c != b'"' && c != b'\\' {
+            i += 1
+            continue
+        }
+        local n: usize = 1
+        local code = utf8Decode(&s.ptr[i], s.len - i, &n)
+        if isControl(code) || code == 0x22 || code == 0x5c {
+            out.append(s[done..i])
+            appendEscape(out, code)
+            done = i + n
+        }
+        i += n
+    }
+    out.append(s[done..])
+    out.push(b'"')
+}
+
+/// `code` is a quote, a backslash or a control character, or below 0 for a byte that is not UTF-8.
+fn appendEscape(out: *String, code: i32) {
+    switch code {
+        case 0x22 { out.append("\\\"") }
+        case 0x5c { out.append("\\\\") }
+        case 0x0a { out.append("\\n") }
+        case 0x0d { out.append("\\r") }
+        case 0x09 { out.append("\\t") }
+        default {
+            if code < 0 { out.append("\\ufffd") } else { fmtAppend(out, "\\u{:04x}", code) }
+        }
+    }
+}
+
+/// Appends the UTC time with microseconds, the finest that every system gives.
+fn appendTime(out: *String, nanos: i64) {
+    local t = nanos < 0 ? 0 : nanos         // the clock failed
+    local text: [u8; 20] = [0; 20]
+    formatRfc3339(fromUnixSeconds(t / 1000000000), &text[0])
+    for i in 0 as usize..19 { out.push(text[i]) }
+    fmtAppend(out, ".{:06}Z", t % 1000000000 / 1000)
+}
+
+#if test
+from "std" import assert, jsonValid
+from "field" import field
+
+fn line(format: Format, message: str, f: Field) -> String {
+    local out = String()
+    appendHead(&out, format, 1782444571123456789, Level.Info, message)
+    appendField(&out, format, &f)
+    appendEnd(&out, format)
+    return out
+}
+
+fn json(value: Value) -> String {
+    local out = String()
+    appendJsonValue(&out, &value)
+    return out
+}
+
+fn text(value: Value) -> String {
+    local out = String()
+    appendTextValue(&out, &value)
+    return out
+}
+
+@test fn aLineHoldsTimeLevelMessageAndFields() {
+    assert!(line(Format.Json, "served", field("status", 200))
+        .equals("{\"time\":\"2026-06-26T03:29:31.123456Z\",\"level\":\"info\",\"message\":\"served\",\"status\":200}\n"))
+    assert!(line(Format.Text, "a request", field("status", 200)).equals("2026-06-26T03:29:31.123456Z INFO  a request status=200\n"))
+}
+
+@test fn aFieldCannotReplaceAPartOfTheLine() {
+    assert!(line(Format.Json, "m", field("level", "x")).contains("\"message\":\"m\",\"_level\":\"x\"}"))
+    assert!(line(Format.Text, "m", field("time", 1)).endsWith(" m _time=1\n"))
+}
+
+@test fn numbersKeepTheirValue() {
+    assert!(json(Value.Int(-9223372036854775807 - 1)).equals("-9223372036854775808"))
+    assert!(json(Value.Uint(18446744073709551615)).equals("18446744073709551615"))
+    assert!(json(Value.Float(0.25)).equals("0.25"))
+    assert!(json(Value.Bool(false)).equals("false"))
+}
+
+@test fn everyFloatIsValidJson() {
+    local zero = 0.0
+    for x in [0.0, -1.5, 1.0e300, 5.0e-324, 1.0 / zero, -1.0 / zero, zero / zero] {
+        assert!(jsonValid(&json(Value.Float(*x))))
+    }
+}
+
+@test fn quotedTextEscapesWhatWouldBreakTheLine() {
+    assert!(json(Value.Text("")).equals("\"\""))
+    assert!(json(Value.Text("a\"b\\c\nd\re\tf")).equals("\"a\\\"b\\\\c\\nd\\re\\tf\""))
+    assert!(json(Value.Text("\x1b[31m\x7f")).equals("\"\\u001b[31m\\u007f\""))
+    assert!(json(Value.Text("ödeme ₺ 🎉")).equals("\"ödeme ₺ 🎉\""))
+}
+
+@test fn bytesThatAreNotUtf8AreReplaced() {
+    assert!(json(Value.Text("a\xffb")).equals("\"a\\ufffdb\""))
+    assert!(json(Value.Text("a\xe2\x82")).equals("\"a\\ufffd\\ufffd\""))
+}
+
+@test fn everyByteGivesAValidLine() {
+    for b in 0..256 {
+        local s = String("x")
+        s.push(b as u8)
+        local out = line(Format.Json, s.asStr(), Field { key: s.asStr(), value: Value.Text(s.asStr()) })
+        assert!(jsonValid(&out))
+        assert!(out.find("\n") == out.length() as i64 - 1)
+        local plain = line(Format.Text, s.asStr(), Field { key: s.asStr(), value: Value.Text(s.asStr()) })
+        assert!(plain.find("\n") == plain.length() as i64 - 1)
+    }
+}
+
+@test fn aTextValueIsQuotedWhenItIsNotOneWord() {
+    assert!(text(Value.Text("/v1/logs")).equals("/v1/logs"))
+    assert!(text(Value.Text("")).equals("\"\""))
+    assert!(text(Value.Text("a b")).equals("\"a b\""))
+    assert!(text(Value.Text("ödeme")).equals("ödeme"))
+    assert!(text(Value.Text("a\xc2\x9bb")).equals("\"a\\u009bb\""))
+    assert!(text(Value.Text("a=b")).equals("\"a=b\""))
+}
+
+@test fn formatOfReadsBothNames() {
+    assert!(formatOf(&String("json")).unwrap() == Format.Json)
+    assert!(formatOf(&String("Text")).unwrap() == Format.Text)
+    assert!(formatOf(&String("xml")).isNone())
+}
+#endif
